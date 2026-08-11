@@ -9,12 +9,15 @@ import {
   resolvePermissionsToBitfield
 } from "@fluxerjs/core";
 
+import { readFileSync } from "node:fs";
+
+import { createCanvas, loadImage } from "canvas";
+
 let reactionRoleMessageId = null;
 
 const client = new Client();
 
 // CONFIG
-const WELCOME_CHANNEL = "👋-welcome-👋";     // channel for join messages
 const HONEYPOT_CHANNEL = "honeypot";   // trap channel
 const LOG_CHANNEL = "📃-moderation-logs-📃";        // optional logging channel
 // LEVEL SYSTEM STORAGE
@@ -74,23 +77,59 @@ client.on("disconnect", () => {
    EMBED WELCOME MESSAGE
 ------------------------------ */
 client.on(Events.GuildMemberAdd, async (member) => {
-  const channel = member.guild.channels.cache.find(
-    ch => ch.name === WELCOME_CHANNEL
-  );
-  if (!channel) return;
+    try {
+        const guild = member.guild;
+        const welcomeChannel = client.channels.cache.find(
+            ch => ch.guildId === guild.id && ch.name === "👋-welcome-👋"
+        );
+        if (!welcomeChannel) return;
 
-  const embed = new EmbedBuilder()
-    .setTitle("👋 Welcome to the server!")
-    .setDescription(
-      `Hey <@${member.id}> — welcome to **${member.guild.name}**!\n\n` +
-      `We're glad to have you here. Make sure to check out the rules and enjoy your stay!`
-    )
-    .setColor(0x5865f2)
-    .setThumbnail(member.user.avatarURL)
-    .setFooter({ text: `Member #${member.guild.memberCount}` })
-    .setTimestamp();
+        // Load background and avatar
+        const bg = await loadImage("welcome.png");
+        const avatarUrl = member.displayAvatarURL({ size: 1024 });
+        const avatar = await loadImage(avatarUrl);
 
-  await channel.send({ embeds: [embed] });
+        // Create canvas
+        const canvas = createCanvas(bg.width, bg.height);
+        const ctx = canvas.getContext("2d");
+
+        // Draw background
+        ctx.drawImage(bg, 0, 0, bg.width, bg.height);
+
+        // Draw circular avatar
+        const avatarSize = 1350; // was 180
+        const avatarX = bg.width / 2 - avatarSize / 2;
+        const avatarY = 200;
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(avatarX + avatarSize / 2, avatarY + avatarSize / 2, avatarSize / 2, 0, Math.PI * 2);
+        ctx.closePath();
+        ctx.clip();
+        ctx.drawImage(avatar, avatarX, avatarY, avatarSize, avatarSize);
+        ctx.restore();
+
+        // Add text
+        ctx.font = "bold 280px Sans-serif"; // was 48px
+        ctx.fillStyle = "#ffffff";
+        ctx.textAlign = "center";
+        ctx.fillText(
+            `Welcome, ${member.user.username}!`,
+            bg.width / 2,
+            bg.height - 150 // moved up for better spacing
+        );
+
+        // Convert to buffer
+        const buffer = canvas.toBuffer("image/png");
+
+        // Send composite image
+        await welcomeChannel.send({
+            content: `||<@${member.user.id}>||`,
+            files: [{ name: "welcome.png", data: buffer }]
+        });
+
+    } catch (err) {
+        console.error("WELCOME CARD ERROR:", err);
+    }
 });
 
 /* -----------------------------
