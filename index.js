@@ -1,7 +1,13 @@
 import dotenv from "dotenv";
 dotenv.config();
 
-import { Client, Events, EmbedBuilder } from "@fluxerjs/core";
+import {
+  Client,
+  Events,
+  EmbedBuilder,
+  PermissionFlags,
+  resolvePermissionsToBitfield
+} from "@fluxerjs/core";
 
 let reactionRoleMessageId = null;
 
@@ -20,8 +26,48 @@ const ROLE_EMOJI_MAP = {
   "📢": "1536583942663045122"  // Announcement Ping
 };
 
-client.on(Events.Ready, () => {
+// Ticket System
+const TICKETS = new Map();
+
+function isTicket(channelId) {
+  return TICKETS.has(channelId);
+}
+
+function getTicket(channelId) {
+  return TICKETS.get(channelId);
+}
+
+function isParentTicket(channelId) {
+  const t = TICKETS.get(channelId);
+  return t && t.parent === null;
+}
+
+function isSubTicket(channelId) {
+  const t = TICKETS.get(channelId);
+  return t && t.parent !== null;
+}
+
+client.on(Events.Ready, async () => {
   console.log("PixelMan is online!");
+  const guild = client.guilds.cache.first();
+  if (!guild) return;
+
+  for (const channel of guild.channels.cache.values()) {
+    if (channel.name.startsWith("ticket-")) {
+      TICKETS.set(channel.id, {
+        parent: null,
+        children: [],
+        owner: channel.name.split("-")[1],
+        createdAt: Date.now()
+      });
+    }
+  }
+});
+
+//---Reconnect To Fluxer---
+client.on("disconnect", () => {
+  console.log("Gateway disconnected — attempting reconnect...");
+  client.login(process.env.FLUXER_BOT_TOKEN);
 });
 
 /* -----------------------------
@@ -54,6 +100,9 @@ client.on(Events.MessageCreate, async (msg) => {
     // --- LEVEL SYSTEM ---
     const userId = msg.author.id;
     const now = Date.now();
+    const user = msg.author;
+    const guild = msg.guild;
+    const parentId = msg.channel.id;
 
     // Ignore bots + commands
     if (!msg.author.bot && !msg.content.startsWith("!")) {
@@ -99,60 +148,203 @@ client.on(Events.MessageCreate, async (msg) => {
       await msg.reply("✅ Ticket panel created.");
     }
 
-    // --- OPEN TICKET ---
-    if (msg.content === "!ticket") {
-      const guild = msg.guild ?? await msg.client.guilds.resolve(msg.guildId);
-      const user = msg.author;
+    if (msg.content.startsWith("!ticket")) {
+        const guild = msg.guild ?? await msg.client.guilds.resolve(msg.guildId);
+        const user = msg.author;
 
-      // Fetch all channels (FluxerJS way)
-      const channels = await guild.fetchChannels().catch(() => null);
-      if (!channels) {
-        await msg.reply("⚠️ I couldn't fetch the server channels.");
-        return;
-      }
+        // detect existing ticket
+        const existing = client.channels.cache.find(
+            ch => ch.guildId === guild.id && ch.name === `ticket-${user.id}`
+        );
 
-      // Check if user already has a ticket
-      const existing = [...channels.values()].find(ch =>
-        ch.name === `ticket-${user.id}`
-      );
+        if (existing) {
+            if (!TICKETS.has(existing.id)) {
+                TICKETS.set(existing.id, {
+                    parent: null,
+                    children: [],
+                    owner: user.id,
+                    createdAt: Date.now()
+                });
+            }
 
-      if (existing) {
-        await msg.reply("⚠️ You already have an open ticket.");
-        return;
-      }
+            await msg.reply(`You already have a ticket open: <#${existing.id}>`);
+            return;
+        }
 
-      // Create ticket channel
-      const channel = await guild.createChannel({
-        name: `ticket-${user.id}`,
-        type: 0, // text channel
-      });
+        // CREATE NEW TICKET
+        const parentId = msg.channel.parentId;
 
-      // Set permissions (FluxerJS way)
-      await channel.editPermission(guild.id, {
-        type: 0, // role
-        deny: ["ViewChannel"]
-      });
+        const channel = await guild.createChannel({
+            name: `ticket-${user.id}`,
+            type: 0,
+            parent_id: parentId
+        });
 
-      await channel.editPermission(user.id, {
-        type: 1, // member
-        allow: ["ViewChannel", "SendMessages"]
-      });
+        // ⭐ PERMISSION COPY MUST BE HERE ⭐
+        try {
+            const parentChannel = client.channels.cache.get(parentId);
 
-      await channel.send(
-        `🎫 **Ticket opened by <@${user.id}>**\nUse \`!close\` to close this ticket.`
-      );
+            if (parentChannel) {
+                // If you want custom perms, apply them here
+                // FluxerJS cannot copy overwrites automatically
+            }
+        } catch (err) {
+            console.error("PERMISSION COPY ERROR:", err);
+        }
 
-      await msg.reply("📨 Your ticket has been created!");
+        // REGISTER TICKET
+        TICKETS.set(channel.id, {
+            parent: null,
+            children: [],
+            owner: user.id,
+            createdAt: Date.now()
+        });
+
+        await msg.reply(`Your ticket has been created: <#${channel.id}>`);
     }
 
     // --- CLOSE TICKET ---
     if (msg.content === "!close") {
-      if (!msg.channel.name.startsWith("ticket-")) {
-        await msg.reply("⚠️ This command can only be used inside a ticket.");
+        try {
+            const channelId = msg.channel.id;
+
+            // Check registry
+            if (!isTicket(channelId)) {
+                await msg.reply("⚠️ This is not a ticket.");
+                return;
+            }
+
+            const ticket = getTicket(channelId);
+
+            // Close subtickets first
+            if (ticket.children && ticket.children.length > 0) {
+                for (const childId of ticket.children) {
+                    try {
+                        const childChannel = client.channels.cache.get(childId);
+                        if (childChannel) {
+                            await childChannel.delete({ silent: true });
+                        }
+                        TICKETS.delete(childId);
+                    } catch (err) {
+                        console.error("SUBTICKET CLOSE ERROR:", err);
+                    }
+                }
+            }
+
+            // Delete parent ticket from registry
+            TICKETS.delete(channelId);
+
+            // Delete the ticket channel
+            try {
+                await msg.reply("🗑️ Closing ticket...");
+                await msg.channel.delete({ silent: true });
+            } catch (err) {
+                console.error("DELETE ERROR:", err);
+                await msg.reply("⚠️ Could not delete the ticket channel.");
+            }
+
+        } catch (err) {
+            console.error("CLOSE ERROR:", err);
+            await msg.reply("⚠️ Close command crashed — check console.");
+        }
+    }
+
+    // --- CREATE SUBTICKET ---
+    if (msg.content.startsWith("!subticket")) {
+        try {
+            const parentId = msg.channel.id;
+
+            // Check if current channel is a ticket
+            if (!isTicket(parentId)) {
+                await msg.reply("⚠️ This is not a ticket.");
+                return;
+            }
+
+            const parentTicket = getTicket(parentId);
+            const guild = msg.guild ?? await msg.client.guilds.resolve(msg.guildId);
+            const user = msg.author;
+
+            // Create subticket channel
+            let subChannel;
+            try {
+                subChannel = await guild.createChannel({
+                    type: 0,
+                    name: `subticket-${user.id}-${Date.now()}`,
+                    parent_id: msg.channel.parentId
+                });
+            } catch (err) {
+                console.error("SUBTICKET CREATE ERROR:", err);
+                await msg.reply("⚠️ Failed to create subticket channel.");
+                return;
+            }
+
+            // Register subticket
+            try {
+                TICKETS.set(subChannel.id, {
+                    parent: parentId,
+                    children: [],
+                    owner: user.id,
+                    createdAt: Date.now()
+                });
+
+                // Add child to parent
+                parentTicket.children.push(subChannel.id);
+            } catch (err) {
+                console.error("SUBTICKET REGISTRY ERROR:", err);
+                await msg.reply("⚠️ Failed to register subticket.");
+                return;
+            }
+
+            try {
+                await subChannel.editPermission(user.id, {
+                    type: 1, // member
+                    allow: 1024 | 2048 | 4096, // normal numbers, NOT BigInt
+                    deny: 0
+                });
+
+                await subChannel.editPermission(guild.id, {
+                    type: 0, // role
+                    deny: 1024 | 2048 // normal numbers
+                });
+            } catch (err) {
+                console.error("SUBTICKET PERMISSION ERROR:", err);
+            }
+
+            await msg.reply(`📄 Subticket created: <#${subChannel.id}>`);
+
+        } catch (err) {
+            console.error("SUBTICKET ERROR:", err);
+            await msg.reply("⚠️ Subticket command crashed — check console.");
+        }
+    }
+
+    // --- CLOSE SUB-TICKET ---
+    if (msg.content === "!closesub") {
+      const channelId = msg.channel.id;
+
+      // Must be a ticket
+      if (!isTicket(channelId)) {
+        await msg.reply("⚠️ This is not a ticket.");
         return;
       }
 
-      await msg.reply("🗑️ Closing ticket...");
+      // Must be a sub-ticket
+      if (!isSubTicket(channelId)) {
+        await msg.reply("⚠️ You can only use `!closesub` inside a sub-ticket.");
+        return;
+      }
+
+      const ticket = getTicket(channelId);
+      const parentId = ticket.parent;
+
+      // Remove this sub-ticket from parent's children list
+      const parentTicket = getTicket(parentId);
+      parentTicket.children = parentTicket.children.filter(id => id !== channelId);
+
+      // Remove from registry
+      TICKETS.delete(channelId);
+
+      await msg.reply("📄 Closing sub-ticket...");
       await msg.channel.delete({ silent: true }).catch(() => {});
     }
 
@@ -297,13 +489,17 @@ client.on(Events.MessageCreate, async (msg) => {
         console.error("KICK ERROR:", err);
         await msg.reply("⚠️ I couldn't kick that user. Check my permissions or role hierarchy.");
       }
-    }
+  }
 
-  // --- HONEYPOT BELOW THIS ---
+}); 
+
+// --- HONEYPOT BELOW THIS ---
+client.on(Events.MessageCreate, async (msg) => {
   if (msg.channel.name === HONEYPOT_CHANNEL) {
     // Prevent banning the owner
     const guild = msg.guild ?? await msg.client.guilds.resolve(msg.guildId);
     if (!guild) return;
+
     if (msg.author.id === guild.ownerId) {
       console.log("Owner triggered honeypot — ignoring.");
       return;
@@ -321,8 +517,10 @@ client.on(Events.MessageCreate, async (msg) => {
           `🚨 Honeypot triggered by **${msg.author.tag}** (${msg.author.id})`
         );
       }
+
     } catch (err) {
       console.error("HONEYPOT ERROR:", err);
+
       const logChannel = guild.channels.cache.find(ch => ch.name === LOG_CHANNEL);
       if (logChannel) {
         await logChannel.send(
@@ -449,7 +647,4 @@ client.on(Events.MessageReactionRemove, async ({ reaction, emoji, userId, messag
   await member.roles.remove(roleId);
 });
 
-/* -----------------------------
-   LOGIN
------------------------------- */
 await client.login(process.env.FLUXER_BOT_TOKEN);
